@@ -38,12 +38,25 @@ def texte(ev, prod, sala):
     return {'oras': up(oras, mici.get('mare')), 'data': up(data, mici.get('mare')), 'sala': up(nsala, mici.get('pensula'))}
 
 
+FONTURI = {'anton': 'Anton-Regular.ttf', 'anton sc': 'AntonSC-Regular.ttf', 'lexend exa': 'LexendExa-ExtraLight.ttf'}
+FINAL_IMPLICIT = {'banda': 1407, 'cx': 540, 'lat': 960, 'oras': {'cap': 83, 'jos': 1577}, 'data': {'cap': 79, 'jos': 1721}, 'culoare': '#ffffff',
+                  'fundal': '#000000', 'spatiere': 0, 'acoperaDeLa': None, 'anim': .6, 'pas': .2, 'urcare': 40, 'dupaCard': .4}
+
+
+def font_dupa_nume(nume):
+    import os
+    f = FONTURI.get((nume or 'Anton SC').strip().lower())
+    if not f:
+        sys.exit(f'Nu am fișierul fontului „{nume}” (pune-l în fonts/ sau dă --font)')
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'fonts', f)
+
+
 class Font:
-    def __init__(self, path):
+    def __init__(self, path, model='HEBRUARI'):
         self.path = path
         self.cache = {}
         f = self.get(100)
-        self.rap = -f.getbbox('HEBRUARI', anchor='ls')[1] / 100  # ca raportMaj din aplicație
+        self.rap = -f.getbbox(model, anchor='ls')[1] / 100  # ca raportMaj din aplicație
 
     def get(self, px):
         k = round(px * 4) / 4
@@ -168,6 +181,67 @@ def lipeste(cadru, img, bb, sc, ancora, alfa):
         cadru.alpha_composite(img.crop((l, t, r, b)), (x0 + l, y0 + t))
 
 
+def pregateste_final(prod, cfg, T):
+    """finalul clipurilor de tip Face 2 Face: o bandă neagră jos, cu orașul și data care urcă pe rând"""
+    sab = prod.get('sablon') or {}
+    F = {**FINAL_IMPLICIT, **(sab.get('final') or {})}
+    card = cfg.get('card')
+    if card is not None:
+        fin = card + F.get('dupaCard', .4)
+    elif prod.get('clipFinalDeLa') not in (None, ''):
+        fin = float(prod['clipFinalDeLa'])
+    else:
+        return None
+    acopera = card - .03 if card is not None else (F.get('acoperaDeLa') if F.get('acoperaDeLa') is not None else fin)
+    font = Font(font_dupa_nume(prod.get('fontFinal') or 'Lexend Exa'), 'HEBRUARI27')
+    linii = []
+    for t, L in ((T['oras'], F['oras']), (T['data'], F['data'])):
+        if not t:
+            continue
+        px = L['cap'] / font.rap
+        w = latime(font, t, px, F['spatiere'])
+        if w > F['lat']:
+            px *= F['lat'] / w
+            w = latime(font, t, px, F['spatiere'])
+        m = Image.new('L', (W, H), 0)
+        d = ImageDraw.Draw(m)
+        x = F['cx'] - w / 2
+        fo = font.get(px)
+        for ch in t:
+            d.text((x, L['jos']), ch, font=fo, fill=255, anchor='ls')
+            x += fo.getlength(ch) + F['spatiere'] * px
+        strat = Image.new('RGBA', (W, H), F['culoare'])
+        strat.putalpha(m)
+        top = max(F['banda'], L['jos'] - L['cap'] - 30)
+        jos = min(H, L['jos'] + 40)
+        linii.append((strat.crop((0, top, W, jos)), top))
+    return {'F': F, 'fin': fin, 'acopera': acopera, 'linii': linii}
+
+
+def stare_final(Fin, t):
+    if not Fin or t < Fin['acopera']:
+        return None
+    F = Fin['F']
+    qs = tuple(round(usor((t - Fin['fin'] - i * F['pas']) / F['anim']), 3) if t >= Fin['fin'] else 0 for i in range(len(Fin['linii'])))
+
+    def des(c):
+        banda = Image.new('RGBA', (W, H - F['banda']), F['fundal'])
+        c.alpha_composite(banda, (0, F['banda']))
+        for (img, top), q in zip(Fin['linii'], qs):
+            if q <= 0:
+                continue
+            y = top + (1 - q) * F['urcare']
+            im = img
+            if q < .999:
+                im = img.copy()
+                im.putalpha(img.split()[3].point(lambda v: int(v * q)))
+            yy = int(round(y))
+            dec = max(0, F['banda'] - yy)  # nu iese din bandă
+            if dec < im.height and yy + dec < H:
+                c.alpha_composite(im.crop((0, dec, W, min(im.height, H - yy))), (0, yy + dec))
+    return ('F', qs), des
+
+
 def usor(x):
     x = max(0, min(1, x))
     return 1 - (1 - x) ** 3
@@ -224,7 +298,7 @@ def main():
     ap.add_argument('--sala')
     ap.add_argument('--clip-id', required=True)
     ap.add_argument('--video', required=True)
-    ap.add_argument('--font', required=True)
+    ap.add_argument('--font', help='fontul mare al producției (fontMareFisier); fără el se ia din fonts/ după nume')
     ap.add_argument('--out')
     ap.add_argument('--crf', default='18')
     ap.add_argument('--index', type=int, default=1, help='al câtelea clip al producției (1, 2, ...), pentru numele fișierului')
@@ -234,15 +308,18 @@ def main():
     ev = json.load(open(a.eveniment))
     prod = json.load(open(a.productie))
     sala = json.load(open(a.sala)) if a.sala else None
-    cfg = ((prod.get('sablon') or {}).get('clipuri') or {}).get(a.clip_id)
-    if not cfg or not cfg.get('momente'):
-        sys.exit(f'Clipul {a.clip_id} nu are setări în sablon.clipuri')
+    sab = prod.get('sablon') or {}
+    cfg = (sab.get('clipuri') or {}).get(a.clip_id) or {}
+    momente = cfg.get('momente') or sab.get('momente') or []
+    if not momente:
+        sys.exit(f'Clipul {a.clip_id} nu are setări (sablon.clipuri[id].momente sau sablon.momente)')
     T = texte(ev, prod, sala)
-    F = Font(a.font)
-    M = [pregateste(m, T, F) for m in cfg['momente'] if not m.get('daca') or (m['daca'] == 'sala' and T['sala'])]
+    F = Font(a.font or font_dupa_nume(prod.get('fontMare') or 'Anton SC'))
+    M = [pregateste(m, T, F) for m in momente if not m.get('daca') or (m['daca'] == 'sala' and T['sala'])]
+    FIN = pregateste_final(prod, cfg, T)
 
     def cadru(t, cache={}):
-        st = [s for s in (stare(P, t) for P in M) if s]
+        st = [s for s in (stare(P, t) for P in M) if s] + [s for s in [stare_final(FIN, t)] if s]
         key = tuple(s[0] for s in st)
         if key not in cache:
             c = Image.new('RGBA', (W, H), (0, 0, 0, 0))
